@@ -14,14 +14,16 @@
     let llw_audio_filenames = [];
 
     let llw_saved_words = [];  // NOTE : On extension removal, this stored list will be lost!
-    let llw_highlight_colour = "";
-    let llw_highlight_words = false;
+    let llw_highlight_colour = 'LightCoral';
+    let llw_highlight_words = true;
     let llw_pause_on_saved_word = false;
 
     const llw_anki_btn = document.createElement("div");
     llw_anki_btn.className = "llw_anki_btn lln-external-dict-btn tippy";
     llw_anki_btn.innerHTML = "Anki";
     llw_anki_btn.setAttribute("data-tippy-content", "Send to Anki");
+
+    let llw_highlight_style_element = null;
 
     const llw_remove_highlight_word_btn = document.createElement("div");
     llw_remove_highlight_word_btn.className = "llw_remove_highlight_word_btn-btn lln-external-dict-btn tippy";
@@ -34,6 +36,19 @@
     llw_remove_audio_btn.innerHTML = "RA";
     llw_remove_audio_btn.setAttribute("data-tippy-content", "Remove audio for current sub from the cache");
     llw_remove_audio_btn.onclick = Subtitle_Audio_Remove;
+
+    const llw_btns = [llw_anki_btn, llw_remove_highlight_word_btn, llw_remove_audio_btn];
+
+    let llw_last_clicked_sub_index = null;
+
+    const llw_screenshot_mime_type = 'image/jpeg';
+    const llw_screenshot_extension = 'jpg';
+    const llw_screenshot_width = 640;
+    const llw_image_quality = 0.8;
+    let llw_capture_canvas = null;
+
+    const llw_audio_maximum_recording_time = 16; // seconds
+
 
     //
     // STARTUP
@@ -52,11 +67,11 @@
     {
         let llw_search_class_name = "";
 
-        if (window.location.href.includes("netflix"))
+        if (window.location.hostname.includes("netflix"))
         {
             llw_search_class_name = "lln-netflix";
         }
-        else if (window.location.href.includes("youtube"))
+        else if (window.location.hostname.includes("youtube"))
         {
             llw_search_class_name = "lln-youtube";
         }
@@ -75,10 +90,52 @@
                 clearInterval(check_dict_wrap_exists);
                 console.log(`'${llw_search_class_name}' class has been found!`)
 
-                Add_Functions_To_Side_Bar_Subs();
                 Highlight_Words_Setup();
             }
         }, 100);
+
+        // Watch for the dictionary popup being created, one check per frame
+        let popup_check_queued = false;
+        const popup_observer = new MutationObserver(() =>
+        {
+            if (popup_check_queued) return;
+
+            popup_check_queued = true;
+            requestAnimationFrame(() =>
+            {
+                popup_check_queued = false;
+                Add_Anki_Button_To_Popup_Dictionary();
+            });
+        });
+        popup_observer.observe(document.body, { childList: true, subtree: true });
+
+        // updated on every word click outside the popup, so it can't go stale
+        document.addEventListener('mousedown', (event) =>
+        {
+            const word_element = event.target.closest('.lln-word');
+            if (!word_element || word_element.closest('.lln-full-dict'))
+            {
+                return;  // not a word click, or a click on an example sentence inside the popup
+            }
+
+            const row_element = word_element.closest('.lln-sentence-wrap');
+            llw_last_clicked_sub_index = row_element ? row_element.dataset.index : null;
+        }, true);  // capture phase, so it runs before Language Reactor's own handlers
+
+
+        llw_anki_btn.onclick = (event) =>
+        {
+            const current_sub_index = document.getElementById('lln-subs')?.dataset.index;
+
+            if (llw_last_clicked_sub_index !== null && llw_last_clicked_sub_index !== current_sub_index)
+            {
+                Handle_Jump_To_Subtitle_With_Sidebar();  // clicked a different line, so jump to it first
+            }
+            else
+            {
+                Subtitle_Dictionary_Get_Data(event);
+            }
+        };
     }
 
     //
@@ -93,128 +150,32 @@
             return;
         }
 
-        const btn_location = document.getElementsByClassName('lln-external-dicts-container')[0];
+        // older version uses              'lln-external-dicts-container'
+        // Language Reactor 6.0.1 uses     'lln-dict-external'
+        const btn_location = document.querySelector('.lln-dict-external, .lln-external-dicts-container');
         if (!btn_location)
         {
-            console.log("Error finding element 'lln-external-dicts-container', unable to add the Anki button");
-            return;
+            return;  // popup not open (or not rendered yet), the observer will call again
         }
 
-        const popup_dict_element = document.getElementsByClassName('lln-full-dict')[0];
-        if (!popup_dict_element)
+        const info_btn = btn_location.querySelector('.lln-info-btn');
+        if (info_btn)
         {
-            console.log("Error finding element 'lln-full-dict', unable to add the Anki button");
-            return;
+            info_btn.before(...llw_btns);
         }
-
-        llw_anki_btn.onclick = popup_dict_element.classList.contains("right") ?
-            Handle_Jump_To_Subtitle_With_Sidebar :
-            Subtitle_Dictionary_Get_Data;
-
-        btn_location.append(llw_anki_btn, llw_remove_highlight_word_btn, llw_remove_audio_btn);
+        else
+        {
+            btn_location.append(...llw_btns);
+        }
 
         console.log("Anki button has been added!!");
     }
 
-    function Handle_Jump_To_Subtitle_With_Sidebar()
-    {
-        // When we click a word in the sidebar that is not the active subtitle, we will
-        // will jump to that subtitle in the video, pause, then send the relevant data
-        // to anki
-        console.log("[Handle_Subtitle_Dictionary] Side Bar Dictionary has been clicked...")
+    //
+    // VIDEO
+    //
 
-        // If there is no current "active" subtitle, then we cannot remove the "active"
-        let active_element = document.querySelector('.lln-vertical-view-sub.lln-with-play-btn.active');
-        if (active_element)
-        {
-            active_element.classList.remove("active")
-        }
-
-        const active_side_bar_subtitile = document.getElementsByClassName('anki-active-sidebar-sub');
-        if (active_side_bar_subtitile.length)
-        {
-            // Get the video element
-            // NOTE : This might be different on Netflix...
-            const video_element = document.getElementsByTagName('video')[0];
-
-            // Add "active" to the current "anki-active-sidebar-sub", "anki-active-sidebar-sub" is set when we
-            // click on a word in the sidebar
-            active_side_bar_subtitile[0].classList.add("active");
-
-            // Jump video to the subtitle with the word we want
-            document.querySelector('.anki-onclick.active').click();
-
-            console.log("[Handle_Jump_To_Subtitle_With_Sidebar] pause the video!")
-            video_element.pause();
-
-            let checkExist = setInterval(function ()
-            {
-                // Wait for the video to jump to time and be paused...
-                console.log("[Handle_Jump_To_Subtitle_With_Sidebar] Video state = " + video_element.readyState)
-                if (video_element.readyState === 4)
-                {
-                    clearInterval(checkExist)
-                    Subtitle_Dictionary_Get_Data();
-                }
-            }, 250);
-        }
-        else
-        {
-            console.warn("Handle_Jump_To_Subtitle_With_Sidebar - Error with 'anki-active-sidebar-sub'");
-        }
-    }
-
-    function Add_Functions_To_Side_Bar_Subs()
-    {
-        console.log("[Add_Functions_To_Side_Bar_Subs] Adding all 'onclick' events...")
-
-        let wait_for_subtitle_list = setInterval(function () 
-        {
-            const sub_list_element = document.getElementById("lln-vertical-view-subs");
-            if (sub_list_element) 
-            {
-                clearInterval(wait_for_subtitle_list);
-
-                const sub_list_observer = new MutationObserver(function (mutations) 
-                {
-                    mutations.forEach(function (mutation) 
-                    {
-                        let elements_in_view = document.querySelectorAll('.in-scroll');
-
-                        elements_in_view.forEach(function (element) 
-                        {
-                            if (!element.classList.contains("anki-onclick")) 
-                            {
-                                element.classList.add("anki-onclick");
-                                element.onclick = function (event) 
-                                {
-                                    const parent_with_data_index = event.target.parentNode.parentNode;
-
-                                    // Set current "data-index" as the "anki-active-sidebar-sub"
-                                    if (parent_with_data_index.classList.contains("anki-active-sidebar-sub"))
-                                        return;
-
-                                    // We need to search for any element other than the current one that has 
-                                    // the classname 'anki-active-sidebar-sub'
-                                    const elem_with_anki_active = document.getElementsByClassName("anki-active-sidebar-sub")[0];
-
-                                    if (elem_with_anki_active)
-                                    {
-                                        elem_with_anki_active.classList.remove("anki-active-sidebar-sub")
-                                    }
-                                    parent_with_data_index.classList.add("anki-active-sidebar-sub");
-                                };
-                            }
-                        });
-                    });
-                });
-
-                sub_list_observer.observe(sub_list_element, { attributes: true, attributeFilter: ['class'] });
-            }
-        }, 100);
-    }
-
-    function Get_Video_URL()
+    function Video_Get_URL()
     {
         let time_stamped_url = "url_here";
         let video_id = "1234";
@@ -237,7 +198,7 @@
             const video_element = document.getElementsByClassName("video-stream")[0];
             if (!video_element)
             {
-                console.warn("Get_Video_URL YT: Missing video element!");
+                console.warn("Video_Get_URL youtube: Missing video element!");
             }
             else
             {
@@ -261,7 +222,7 @@
             const video_element = document.querySelector("video");
             if (!video_element)
             {
-                console.warn("Get_Video_URL NF: Missing video element!");
+                console.warn("Video_Get_URL netflix: Missing video element!");
             }
             else
             {
@@ -279,27 +240,111 @@
         return [time_stamped_url, video_id, current_time];
     }
 
-
-    function Get_Screenshot()
+    function Video_Get_Element()
     {
-        if (window.location.href.includes("youtube.com/watch"))
+        const { hostname, pathname } = window.location;
+
+        if (hostname.endsWith('youtube.com') && pathname === '/watch')
         {
-            const canvas = document.createElement('canvas');
-            const video = document.getElementsByTagName('video')[0];
-            const ctx = canvas.getContext('2d');
+            return document.getElementsByTagName('video')[0];
+        }
 
-            // Change the size here
-            canvas.width = 640;
-            canvas.height = 360;
+        // TODO : Netflix audio collecting
+        return null;
+    }
 
-            ctx.drawImage(video, 0, 0, 640, 360);
+    //
+    // SIDEBAR (subtitle list)
+    //
 
-            let image_data = canvas.toDataURL("image/png");
-            image_data = image_data.replace(/^data:image\/(png|jpg);base64,/, "")
+    function Handle_Jump_To_Subtitle_With_Sidebar()
+    {
+        // When we click a word in the sidebar that is not the current subtitle, we jump to that
+        // subtitle in the video, pause, then send the relevant data to anki
+        console.log("[Handle_Jump_To_Subtitle_With_Sidebar] Side Bar Dictionary has been clicked...");
 
+        const sidebar_row = document.querySelector(`#lln-vertical-view-subs [data-index="${llw_last_clicked_sub_index}"]`);
+        if (!sidebar_row)
+        {
+            console.warn("[Handle_Jump_To_Subtitle_With_Sidebar] Could not find the sidebar row for index " + llw_last_clicked_sub_index);
+            return;
+        }
+
+        const video_element = Video_Get_Element();
+        if (!video_element)
+        {
+            console.warn("[Handle_Jump_To_Subtitle_With_Sidebar] Could not find the video element");
+            return;
+        }
+
+        let has_sent = false;
+        const send_to_anki = () =>
+        {
+            if (has_sent)
+            {
+                return;
+            }
+            has_sent = true;
+            clearTimeout(fallback_timer);
+
+            video_element.pause();
+            Subtitle_Dictionary_Get_Data();
+        };
+
+        video_element.addEventListener('seeked', send_to_anki, { once: true });
+
+        const fallback_timer = setTimeout(send_to_anki, 2000);
+
+        // clicking the row makes Language Reactor seek to that subtitle
+        sidebar_row.click();
+        video_element.pause();
+    }
+
+    //
+    // SCREENSHOT
+    //
+
+    function Capture_Youtube_Frame()
+    {
+        const video_element = Video_Get_Element();
+        if (!video_element || video_element.readyState < 2 || video_element.videoWidth === 0)
+        {
+            throw new Error('YouTube video_element is not ready');
+        }
+
+        // keep video's aspect ratio instead of stretching to a fixed height
+        const width = llw_screenshot_width;
+        const height = Math.round(width * video_element.videoHeight / video_element.videoWidth);
+
+        if (!llw_capture_canvas)
+        {
+            llw_capture_canvas = document.createElement('canvas');
+        }
+        if (llw_capture_canvas.width !== width || llw_capture_canvas.height !== height)
+        {
+            llw_capture_canvas.width = width;
+            llw_capture_canvas.height = height;
+        }
+
+        llw_capture_canvas.getContext('2d').drawImage(video_element, 0, 0, width, height);
+
+        const data_url = llw_capture_canvas.toDataURL(llw_screenshot_mime_type, llw_image_quality);
+        const data = data_url.slice(data_url.indexOf(',') + 1);
+
+        return data;
+    }
+
+    function Video_Get_Screenshot()
+    {
+        const { hostname, pathname } = window.location;
+
+        if (hostname.endsWith('youtube.com') && pathname === '/watch')
+        {
+            const image_data = Capture_Youtube_Frame();
             return Promise.resolve(image_data);
         }
-        else if (window.location.href.includes("netflix.com/watch"))
+
+        if (hostname.endsWith('netflix.com') && pathname.startsWith('/watch'))
         {
             const dictionary_element = document.getElementsByClassName('lln-full-dict')[0];
             const extern_dict_row_element = document.getElementsByClassName('lln-external-dicts-row')[0];
@@ -341,22 +386,13 @@
         return Promise.resolve([100, 100, 0]);
     }
 
-    async function Get_Audio()
+    //
+    // AUDIO
+    //
+
+    async function Video_Get_Audio()
     {
-        let video_element = null;
-
-        // NOTE : URL and Screenshot functions use this too, set global instead?
-        if (window.location.href.includes("youtube.com/watch"))
-        {
-            video_element = document.getElementsByTagName('video')[0];
-        }
-        else if (window.location.href.includes("netflix.com/watch"))
-        {
-            // TODO : Netflix audio collecting
-            //video_element = document.querySelector("video");
-            return null;
-        }
-
+        let video_element = Video_Get_Element();
         if (!video_element)
         {
             console.warn("No video element found to get audio");
@@ -370,81 +406,119 @@
             return null;
         }
 
-        let auto_stop_initial_state = false; // Should we even bother saving this?
-        let auto_pause_element = document.getElementsByClassName('lln-toggle')[0];
-        if (auto_pause_element)
+        const stream = video_element.captureStream();
+        const all_tracks = stream.getTracks();
+        const audio_tracks = stream.getAudioTracks();
+        if (audio_tracks.length === 0)
         {
-            auto_stop_initial_state = auto_pause_element.checked;
-            if (!auto_stop_initial_state)
-            {
-                auto_pause_element.click() // Turn on autopause
-                console.log("Autopause has been turned ON");
-            }
+            all_tracks.forEach(function (track) { track.stop(); });
+            console.warn("Video has no audio tracks to record");
+            return null;
         }
 
-        const stream = video_element.captureStream();
-        const audioStream = new MediaStream(stream.getAudioTracks());
+        const preferred_mime_type = 'audio/webm;codecs=opus';
+        const recorder_options = MediaRecorder.isTypeSupported(preferred_mime_type)
+            ? { mimeType: preferred_mime_type, audioBitsPerSecond: 48000 }
+            : {};
 
-        const recorder = new MediaRecorder(audioStream);
+        const auto_pause_element = document.getElementsByClassName('lln-toggle')[0];
         const chunks = [];
 
-        recorder.ondataavailable = event => chunks.push(event.data);
-        const audio_promise = new Promise((resolve, reject) =>
+        return new Promise(function (resolve, reject)
         {
-            recorder.onstop = () =>
+            let recorder = null;
+            let timeout_id = 0;
+            let is_cleaned_up = false;
+            let turned_on_auto_pause = false;
+
+            function cleanup() // every exit path goes through here
             {
-                const blob = new Blob(chunks, { type: 'audio/webm' });
-                const reader = new FileReader();
-                reader.onloadend = () =>
+                if (is_cleaned_up) return;
+                is_cleaned_up = true;
+
+                clearTimeout(timeout_id);
+                video_element.removeEventListener('pause', stop_recording);
+                all_tracks.forEach(function (track) { track.stop(); });
+
+                if (turned_on_auto_pause)
                 {
-                    const audio_data = reader.result.split(',')[1];
-                    resolve(audio_data);
-                };
-                reader.readAsDataURL(blob);
-            };
-        });
-
-        function onTimeUpdate()
-        {
-            if (video_element.paused && video_element.readyState === 4)
-            {
-                recorder.stop();
-                clearTimeout(audio_recording_timeout);
-
-                console.log("Audio recording automatically stopped")
-                video_element.removeEventListener('timeupdate', onTimeUpdate);
-
-                if (!auto_stop_initial_state)
-                {
-                    auto_pause_element.click() // Turn off autopause
+                    auto_pause_element.click();
                     console.log("Autopause has been turned back OFF");
                 }
-                video_element.pause();
             }
-        }
 
-        video_element.addEventListener('timeupdate', onTimeUpdate);
-
-        const audio_maximum_recording_time = 16; // seconds
-        const audio_recording_timeout = setTimeout(() =>
-        {
-            recorder.stop();
-            console.log(`Audio recording stopped after ${audio_maximum_recording_time} seconds`);
-
-            video_element.removeEventListener('timeupdate', onTimeUpdate);
-
-            if (!auto_stop_initial_state)
+            function stop_recording()
             {
-                auto_pause_element.click(); // Turn off autopause
-                console.log("Autopause has been turned back OFF");
+                if (recorder && recorder.state !== 'inactive')
+                {
+                    recorder.stop();
+                }
             }
-        }, audio_maximum_recording_time * 1000); // ms = s * 1000
 
-        console.log("Audio recording started");
-        audio_play_button.click();
-        recorder.start();
+            try
+            {
+                recorder = new MediaRecorder(new MediaStream(audio_tracks), recorder_options);
 
-        return audio_promise;
+                recorder.ondataavailable = function (event)
+                {
+                    if (event.data.size > 0)
+                    {
+                        chunks.push(event.data);
+                    }
+                };
+
+                recorder.onerror = function (event)
+                {
+                    cleanup();
+                    reject(event.error);
+                };
+
+                recorder.onstop = async function ()
+                {
+                    cleanup();
+                    try
+                    {
+                        const blob = new Blob(chunks, { type: recorder.mimeType });
+                        const reader = new FileReader();
+                        reader.onloadend = () =>
+                        {
+                            const audio_data = reader.result.split(',')[1];
+                            resolve(audio_data);
+                        };
+                        reader.readAsDataURL(blob);
+                    }
+                    catch (error)
+                    {
+                        reject(error);
+                    }
+                };
+
+                if (auto_pause_element && !auto_pause_element.checked)
+                {
+                    auto_pause_element.click();
+                    turned_on_auto_pause = true;
+                    console.log("Autopause has been turned ON");
+                }
+
+                // autopause pausing the video at the end of the subtitle is our stop signal
+                video_element.addEventListener('pause', stop_recording);
+
+                timeout_id = setTimeout(function ()
+                {
+                    console.log(`Audio recording stopped after ${llw_audio_maximum_recording_time} seconds`);
+                    stop_recording();
+                }, llw_audio_maximum_recording_time * 1000); // ms = s * 1000
+
+                console.log("Audio recording started");
+                recorder.start();
+                audio_play_button.click();
+            }
+            catch (error)
+            {
+                cleanup();
+                reject(error);
+            }
+        });
     }
 
     function Subtitle_Audio_Remove()
@@ -456,7 +530,7 @@
             sub_index = element.dataset.index;
         }
 
-        [video_url, video_id, video_current_time] = Get_Video_URL();
+        const [video_url, video_id, video_current_time] = Video_Get_URL();
 
         const audio_filename = `LLW_to_Anki_${video_id}_${sub_index}.webm`;
 
@@ -520,7 +594,7 @@
                         let image_data = {};
                         let audio_data = {};
 
-                        [video_url, video_id, video_current_time] = Get_Video_URL();
+                        const [video_url, video_id, video_current_time] = Video_Get_URL();
                         if (video_current_time === 0) console.warn("We did not get a current time");
 
                         if (ankiFieldURL)
@@ -538,7 +612,7 @@
 
                             if (!llw_screenshot_filenames.includes(image_filename))
                             {
-                                const captured_image_data = await Get_Screenshot();
+                                const captured_image_data = await Video_Get_Screenshot();
                                 if (captured_image_data)
                                 {
                                     llw_screenshot_filenames.push(image_filename);
@@ -564,28 +638,16 @@
                         // The popup dictionary window
                         let selected_word = "";
                         let word_base_form = "";
-                        const dict_context = document.getElementsByClassName('lln-dict-contextual');
-                        if (dict_context.length)
+                        const dict_context = document.getElementsByClassName('lln-dict-contextual')[0];
+                        if (dict_context)
                         {
-                            // Get word selected, the word which is visible in the subtitle
-                            selected_word = dict_context[0].children[1].innerText;
+                            // Language Reactor 6.0.1 has a dedicated word element, older versions need the child index fallback
+                            const word_element = dict_context.querySelector('.lln-dict-word') ?? dict_context.children[1];
+                            selected_word = word_element?.innerText ?? "";
 
                             const selected_element = document.getElementsByClassName('lln-is-open-in-full-dict')[0];
-                            if (selected_element)
-                            {
-                                const data_word_key = selected_element.getAttribute('data-word-key');
-                                word_base_form = data_word_key.split('|')[1]; // "пешеходный"
-
-                                // NOTE : should we always be storing the saved word, regardless of highliting?
-                                console.log(`Adding base form to word list : ${word_base_form}`);
-                                if (!llw_saved_words.includes(word_base_form))
-                                {
-                                    llw_saved_words.push(word_base_form);
-
-                                    Highlight_Words_Store();
-                                }
-                            }
-
+                            word_base_form = selected_element?.dataset.wordKey?.split('|')[1] ?? selected_word;
+                            Highlight_Words_Word_Saved(word_base_form);
 
                             if (ankiBaseFormSelected)
                             {
@@ -606,12 +668,16 @@
                             {
                                 console.log("Fill ankiBasicTranslationSelected");
 
-                                const translation_text = dict_context[0].innerText; // ex: '3k\nвпечатлениях\nimpressions'
+                                const translation_text = dict_context.innerText; // ex: '3k\nвпечатлениях\nimpressions'
 
                                 const translation_text_without_most_common_number = translation_text.split("\n").slice(1); // removing the 3k, 2k, 4k, from the translation
 
                                 card_data[ankiBasicTranslationSelected] = translation_text_without_most_common_number.join('<br>'); // replace line brea '\n' with <br> tag
                             }
+                        }
+                        else
+                        {
+                            console.log("Error finding 'lln-dict-contextual', unable to get the selected word");
                         }
 
                         // Get full definition (this is the difinitions provided bellow the AI part)
@@ -650,6 +716,9 @@
                                 {
                                     // Make selected word bold in the subtitles, might not work for all languages :(
                                     card_data[ankiSubtitleSelected] = subtitle.replace(new RegExp(`(?<![\u0400-\u04ff])${selected_word}(?![\u0400-\u04ff])`, 'gi'), "<b>" + selected_word + "</b>");
+
+                                    // Cloze deletion, replace selected word with underscores matching the word length
+                                    // card_data[ankiSubtitleSelected] = subtitle.replace(new RegExp(`(?<![\u0400-\u04ff])${selected_word}(?![\u0400-\u04ff])`, 'gi'), (match) => "_".repeat(match.length));
                                 }
                             }
                         }
@@ -731,7 +800,7 @@
 
                             if (!llw_audio_filenames.includes(audio_filename))
                             {
-                                const audio_raw_data = await Get_Audio();
+                                const audio_raw_data = await Video_Get_Audio();
                                 if (audio_raw_data)
                                 {
                                     llw_audio_filenames.push(audio_filename);
@@ -763,8 +832,6 @@
                             {
                                 const ai_text = ai_element.textContent;
                                 card_data[ankiAiAssistantSelected] = ai_text;
-
-                                console.log(ai_text);
                             }
                         }
 
@@ -779,8 +846,8 @@
                             "url": ankiConnectUrl || 'http://localhost:8765',
                         }
 
-                        // TODO : if anki is not open, then all the data for screenshots, audio, card data is still
-                        // collected, we should check way earlier if it is open or not
+                        // if (word_base_form) Highlight_Words_Word_Saved(word_base_form);
+
                         LLW_Send_Data_To_Anki(anki_settings, card_data, image_data, audio_data);
                     }).catch((error) =>
                     {
@@ -827,26 +894,42 @@
     {
         if (areaName === 'local') // or 'sync' if using sync storage
         {
-            // oldValue, newValue, are special words, dont change them
-            for (let [key, { oldValue, newValue }] of Object.entries(changes))
+            let stylesheet_needs_update = false;
+
+            // oldValue, newValue are special names from the chrome API, don't rename them
+            for (const [key, { oldValue, newValue }] of Object.entries(changes))
             {
+                console.log(`${key} has changed from '${oldValue}' to '${newValue}'`);
+
                 if (key === 'ankiHighLightSavedWords')
                 {
-                    console.log(`${key} has changed from '${oldValue}' to '${newValue}'`);
-                    llw_highlight_words = newValue;
+                    llw_highlight_words = newValue ?? true;
+                    stylesheet_needs_update = true;
                 }
-
-                if (key === 'ankiHighLightColour')
+                else if (key === 'ankiHighLightColour')
                 {
-                    console.log(`${key} has changed from '${oldValue}' to '${newValue}'`);
-                    llw_highlight_colour = newValue;
+                    llw_highlight_colour = newValue || 'LightCoral';
+                    stylesheet_needs_update = true;
                 }
-
-                if (key === 'ankiPuaseOnSavedWord')
+                else if (key === 'ankiPuaseOnSavedWord')
                 {
-                    console.log(`${key} has changed from '${oldValue}' to '${newValue}'`);
-                    llw_pause_on_saved_word = newValue;
+                    llw_pause_on_saved_word = newValue ?? false;
                 }
+                else if (key === 'ankiHighlightWordList')
+                {
+                    // TODO : stop this call when we call our own save function,
+                    //          Highlight_Words_Store() triggers this
+
+                    // lowercase to match how words are compared everywhere else
+                    const words = Array.isArray(newValue) ? newValue : [];
+                    llw_saved_words = [...new Set(words.map(word => word.toLowerCase()))];
+                    stylesheet_needs_update = true;
+                }
+            }
+
+            if (stylesheet_needs_update)
+            {
+                Highlight_Words_Update_Stylesheet();
             }
         }
     });
@@ -856,74 +939,158 @@
         chrome.storage.local.get(['ankiHighlightWordList', 'ankiHighLightColour', 'ankiHighLightSavedWords', 'ankiPuaseOnSavedWord'],
             ({ ankiHighlightWordList, ankiHighLightColour, ankiHighLightSavedWords, ankiPuaseOnSavedWord }) =>
             {
-                llw_saved_words = ankiHighlightWordList || [];
-                llw_highlight_colour = ankiHighLightColour || 'LightCoral';
-                llw_highlight_words = ankiHighLightSavedWords;
-                llw_pause_on_saved_word = ankiPuaseOnSavedWord;
+                const stored_words = Array.isArray(ankiHighlightWordList) ? ankiHighlightWordList : [];
 
-                if (!Array.isArray(llw_saved_words))
+                // lowercase and dedupe once on load, the Set keeps first-seen order
+                llw_saved_words = [...new Set(stored_words.map(word => word.toLowerCase()))];
+                if (llw_saved_words.length !== stored_words.length)
                 {
-                    console.error("llw_saved_words is not an array.");
+                    Highlight_Words_Store();
                 }
+
+                llw_highlight_colour = ankiHighLightColour || 'LightCoral';
+                llw_highlight_words = ankiHighLightSavedWords ?? true;
+                llw_pause_on_saved_word = ankiPuaseOnSavedWord ?? false;
+
+                Highlight_Words_Update_Stylesheet();
 
                 console.log("Highlight word settings:", { llw_saved_words, llw_highlight_colour, llw_highlight_words, llw_pause_on_saved_word });
 
-                console.log("Waiting for subtitle content element...");
-                const wait_for_subtitles_to_show = setInterval(function ()
+                let observed_element = null;
+                let highlight_queued = false;
+
+                const observer = new MutationObserver((mutation_list) =>
+                {
+                    // only react to nodes being added or removed, not style or class changes
+                    if (!mutation_list.some(mutation => mutation.type === 'childList') || highlight_queued)
+                    {
+                        return;
+                    }
+
+                    // batch a burst of mutations into one highlight pass per frame
+                    highlight_queued = true;
+                    requestAnimationFrame(() =>
+                    {
+                        highlight_queued = false;
+                        Auto_Pause_On_Saved_Word();
+                    });
+                });
+
+                // keep checking in case the content element is replaced
+                setInterval(() =>
                 {
                     const sub_content_element = document.getElementById('lln-subs-content');
-                    if (sub_content_element)
+                    if (sub_content_element && sub_content_element !== observed_element)
                     {
                         console.log("Subtitle content element found!");
-                        clearInterval(wait_for_subtitles_to_show);
+                        observer.disconnect();
+                        observer.observe(sub_content_element, { childList: true, subtree: true });
+                        observed_element = sub_content_element;
 
-                        const observer = new MutationObserver((mutationList) =>
-                        {
-                            for (const mutation of mutationList)
-                            {
-                                if (mutation.type === 'attributes')
-                                {
-                                    const element = document.getElementById('lln-subs');
-                                    if (element)
-                                    {
-                                        console.log("We need to update the subtitle highlights");
-
-                                        Highlight_Words_In_Current_Subtitle(llw_highlight_words, llw_pause_on_saved_word);
-
-                                        Add_Anki_Button_To_Popup_Dictionary();
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                        observer.observe(sub_content_element, { attributes: true, subtree: true });
+                        Auto_Pause_On_Saved_Word();
                     }
-                }, 100);
+                }, 500);
             }
         );
     }
 
-    function Highlight_Words_In_Current_Subtitle(should_highlight, should_pause)
+    function Highlight_Words_Update_Stylesheet()
     {
-        const subtitle_element = document.getElementsByClassName('lln-subs')[0];
-        let a_saved_word_was_found_in_subtitle = false;
+        console.log("[Highlight_Words_Update_Stylesheet]");
 
-        subtitle_element.querySelectorAll('[data-word-key*="WORD|"]').forEach((element) =>
+        if (!llw_highlight_style_element)
         {
-            const inner_word = element.innerText.toLowerCase();
+            llw_highlight_style_element = document.createElement('style');
+            llw_highlight_style_element.id = 'llw-highlight-style';
+            document.head.appendChild(llw_highlight_style_element);
+        }
 
-            const data_word_key = element.getAttribute('data-word-key');
-            const key_parts = data_word_key ? data_word_key.split('|') : [];
-            const base_form_word = key_parts.length >= 2 ? key_parts[1].toLowerCase() : null;
+        if (!llw_highlight_words || llw_saved_words.length === 0)
+        {
+            llw_highlight_style_element.textContent = "";
+            return;
+        }
 
-            if (llw_saved_words.includes(inner_word) || (base_form_word && llw_saved_words.includes(base_form_word)))
+        const escape_css_string = (text) => text.replace(/["\\]/g, '\\$&');
+
+        // the "i" flag makes the match case-insensitive, key looks like WORD|писать|ru
+        const selectors = llw_saved_words.map(word =>
+            `#lln-subs [data-word-key^="WORD|${escape_css_string(word)}|" i]`);
+
+        llw_highlight_style_element.textContent =
+            `${selectors.join(',\n')} { color: ${llw_highlight_colour} !important; }`;
+    }
+
+    function Highlight_Words_Word_Saved(base_form_word)
+    {
+        const word = base_form_word.toLowerCase();
+
+        // NOTE : always store the saved word, regardless of highlighting
+        if (!llw_saved_words.includes(word))
+        {
+            console.log(`Adding base form to word list : ${word}`);
+            llw_saved_words.push(word);
+            Highlight_Words_Store();
+            Highlight_Words_Update_Stylesheet();  // the new word lights up straight away
+        }
+
+        Auto_Pause_On_Saved_Word();
+    }
+
+
+    function Highlight_Words_Store()
+    {
+        chrome.storage.local.set({ ankiHighlightWordList: llw_saved_words });
+    }
+
+    function Highlight_Words_Remove_Word()
+    {
+        const selected_element = document.getElementsByClassName('lln-is-open-in-full-dict')[0];
+        if (!selected_element)
+        {
+            console.log("Unable to find element 'lln-is-open-in-full-dict'");
+            return;
+        }
+
+        const base_word_form = selected_element.dataset.wordKey?.split('|')[1]?.toLowerCase();
+        if (!base_word_form)
+        {
+            console.log("Selected element has no usable 'data-word-key'");
+            return;
+        }
+
+        const index = llw_saved_words.indexOf(base_word_form);
+        if (index === -1)
+        {
+            console.log(`Cannot remove '${base_word_form}', it is not in the highlight list`);
+            return;
+        }
+
+        llw_saved_words.splice(index, 1);
+        console.log(`Removed '${base_word_form}' from highlight list`);
+
+        Highlight_Words_Store();
+        Highlight_Words_Update_Stylesheet();
+    }
+
+    function Auto_Pause_On_Saved_Word()
+    {
+        if (!llw_pause_on_saved_word) return;
+
+        const subtitle_element = document.getElementById('lln-subs');
+        if (!subtitle_element) return;
+
+        const a_saved_word_was_found_in_subtitle = [...subtitle_element.querySelectorAll('[data-word-key^="WORD|"]')]
+            .some((element) =>
             {
-                if (should_highlight) element.style.color = llw_highlight_colour || 'LightCoral'; // #F08080
-                a_saved_word_was_found_in_subtitle = true;
-            }
-        });
+                const inner_word = element.innerText.toLowerCase();
+                const base_form_word = element.dataset.wordKey.split('|')[1]?.toLowerCase();
 
-        if (a_saved_word_was_found_in_subtitle && should_pause)
+                return llw_saved_words.includes(inner_word) ||
+                    (base_form_word && llw_saved_words.includes(base_form_word));
+            });
+
+        if (a_saved_word_was_found_in_subtitle)
         {
             const auto_pause_element = document.getElementsByClassName('lln-toggle')[0];
             if (auto_pause_element && !auto_pause_element.checked)
@@ -936,55 +1103,6 @@
         }
     }
 
-    function Highlight_Words_Store()
-    {
-        // NOTE : Does this need to be done everytime?
-        //const unique_words_only = llw_saved_words.reduce((accumulator, current) =>
-        //{
-        //    if (!accumulator.includes(current))
-        //    {
-        //        accumulator.push(current);
-        //    }
-        //    return accumulator;
-        //}, []);
-        //llw_saved_words = unique_words_only;
-        //chrome.storage.local.set({ ankiHighlightWordList: unique_words_only });
-
-        chrome.storage.local.set({ ankiHighlightWordList: llw_saved_words });
-    }
-
-    function Highlight_Words_Remove_Word()
-    {
-        // 1 - Get the base form of the word
-        // 2 - Remove from list
-        // 3 - Update Store 
-
-        const selected_element = document.getElementsByClassName('lln-is-open-in-full-dict')[0];
-        if (selected_element)
-        {
-            const data_word_key = selected_element.getAttribute('data-word-key');
-            const base_word_form = data_word_key.split('|')[1]; // "пешеходный"
-
-            const index = llw_saved_words.indexOf(base_word_form);
-            if (index !== -1)
-            {
-                llw_saved_words.splice(index, 1);
-
-                console.log(`Removed '${base_word_form}' from highlight list`);
-
-                Highlight_Words_Store();
-            }
-            else
-            {
-                console.log(`Cannot remove ${base_word_form} from highlight list`);
-            }
-        }
-        else
-        {
-            console.log("Unable to find element 'lln-is-open-in-full-dict'");
-        }
-    }
-
     //
     // SEND TO ANKI
     //
@@ -993,6 +1111,7 @@
     {
         console.log("Destination : ", anki_settings);
 
+        // TODO : move this check before we collect the data
         if (Object.keys(fields).length === 0)
         {
             show_error_message("No fields were set, please set a field in the settings");
@@ -1058,29 +1177,44 @@
             method: "POST",
             body: JSON.stringify(body),
         })
-            .then((res) => res.json())
+            .then((res) =>
+            {
+                if (!res.ok)
+                {
+                    throw new Error(`AnkiConnect returned HTTP ${res.status}`);
+                }
+                return res.json();
+            })
             .then((data) =>
             {
                 console.log("Fetch Return : ", data);
-                let has_error = false;
 
-                data.forEach((response, index) =>
+                // AnkiConnect version 4 style replies are the array itself, 
+                // version 6 wraps it in { result, error }
+                if (!Array.isArray(data) && data.error)
                 {
-                    if (response.result === null)
+                    show_error_message(`AnkiConnect error: ${data.error}`);
+                    return false;
+                }
+                const responses = Array.isArray(data) ? data : data.result;
+
+                let has_error = false;
+                responses.forEach((response, index) =>
+                {
+                    if (response.error)
                     {
                         show_error_message(`Error in response ${index + 1}: ${response.error}`);
                         has_error = true;
                     }
                 });
 
-                if (!has_error)
-                {
-                    show_success_message(`Successfully added to ANKI`);
-                }
+                if (has_error) return false;
+
+                show_success_message("Successfully added to ANKI");
             })
             .catch((error) =>
             {
-                show_error_message("Anki Post Error! " + error);
+                show_error_message(`Could not reach Anki, is it running with AnkiConnect enabled? (${error})`);
             })
     }
 
@@ -1109,7 +1243,7 @@
                 background: "red",
             }
         }).showToast();
-        console.error(message);
+        console.log(message);
     }
 
 })();
